@@ -10,6 +10,100 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let controlBrowser = CarPlayControlBrowser()
     private let receiverBrowser = TDSCarKitReceiverBrowser()
     private let receiverPicker = UIButton(type: .system)
+    private let keepAlive = BackgroundKeepAlive()
+    private let sessionControl = SessionControl.Listener()
+    private let pairingWindow = SessionControl.PairingWindow()
+    /// Paused by the user: no automatic start or reconnect until Resume.
+    private var paused = UserDefaults.standard.bool(forKey: "carkitPaused") {
+        didSet { UserDefaults.standard.set(paused, forKey: "carkitPaused") }
+    }
+    private var resumeRequested = false
+    /// Stopped by the user: nothing starts or reconnects automatically until they start it again.
+    private var userStopped = UserDefaults.standard.bool(forKey: "carkitStopped") {
+        didSet { UserDefaults.standard.set(userStopped, forKey: "carkitStopped") }
+    }
+    /// iPad: the phone in the current/last session (only it may control this iPad).
+    private var sessionPeer: String?
+    private var phoneAddress: String? {
+        get { sessionPeer ?? UserDefaults.standard.string(forKey: "lastPhoneAddress") }
+    }
+    private var receiverDisplayName = ""
+    private var advancedRows: [UIView] = []
+    private var advancedShown = false
+    /// iPhone: the USB cable path (beta) is used only when no Wi-Fi path applies.
+    private var wiredMode: Bool {
+        UIDevice.current.userInterfaceIdiom == .phone && ConnectionPath.betaUnlocked && ConnectionPath.usbCable.isOn && chosenNetwork() == nil
+    }
+    private var pathSwitches: [ConnectionPath: UISwitch] = [:]
+    private var pathRows: [ConnectionPath: UIView] = [:]
+    private var pathHeader: UIView?
+    private let routerSSIDField = UITextField()
+    private let routerPasswordField = UITextField()
+    private var routerRows: [UIView] = []
+    private var homeRows: [UIView] = []
+    private let piHostField = UITextField()
+    private var piHostRow: UIView?
+    private let betaSwitch = UISwitch()
+    private var betaRows: [UIView] = []
+    private let piBridge = PiBridgeClient()
+    /// iPhone: the Wi-Fi network it is joined to right now (nil if unknown).
+    private var currentSSID: String?
+    /// iPad: the picture on screen comes from the Pi bridge (touches and key frames go there).
+    private var videoFromPi = false
+    private var piTouchDown = false
+    /// iPhone: the Wi-Fi details to give iOS, from the enabled paths. The travel router
+    /// wins while the iPhone is joined to it; otherwise the home network.
+    private func chosenNetwork() -> (ssid: String, password: String, label: String)? {
+        let home = ssidField.text ?? ""
+        let homePassword = openNetworkSwitch.isOn ? "" : (passwordField.text ?? "")
+        let router = TravelRouter.ssid
+        let homeOK = ConnectionPath.homeWiFi.isOn && !home.isEmpty && (openNetworkSwitch.isOn || !homePassword.isEmpty)
+        let routerOK = ConnectionPath.travelRouter.isOn && !router.isEmpty
+        let routerNet = (router, routerPasswordField.text ?? "", "travel router")
+        if routerOK, currentSSID == router { return routerNet }
+        if homeOK, currentSSID == nil || currentSSID == home { return (home, homePassword, "home Wi-Fi") }
+        if routerOK { return routerNet }
+        if homeOK { return (home, homePassword, "home Wi-Fi") }
+        return nil
+    }
+    private func requestKeyFrame() { if videoFromPi { piBridge.requestKeyFrame() } else { receiver.requestKeyFrame() } }
+    private let stopButton = UIButton(type: .system)
+    private var pairRowView: UIView?
+    private var securityRowView: UIView?
+    private var retryCount = 0
+    private var retryTimer: Timer?
+    private var stableTimer: Timer?
+    private var lostCheck: DispatchWorkItem?
+    /// iPad: iOS handed the main screen to the receiver (TDS icon tapped in CarPlay).
+    private var ownedByReceiver = false
+    private let securityControl = UISegmentedControl(items: ["WPA2", "WPA3 / WPA2-WPA3"])
+    private let allowPairSwitch = UISwitch()
+    private let overlayOpacitySlider = UISlider()
+    /// Watches the chosen iPad while connected, to reconnect when it restarts.
+    private let watchBrowser = TDSCarKitReceiverBrowser()
+    private var watchedTargetLost = false
+    private let autoSwitch = UISwitch()
+    private var autoConnectPending = true
+    private var lastAutoAttempt = Date.distantPast
+    /// iPad: time of the last video frame and of the last key-frame request (stall watchdog).
+    private var lastVideoAt = Date.distantPast
+    private var keyframeAskedAt: Date?
+    private var watchdog: Timer?
+    private let reconnectButton = UIButton(type: .system)
+    private var waitingCheck: DispatchWorkItem?
+    /// Shows "Reconnect" only when something is wrong.
+    private func showProblem(_ message: String?) {
+        reconnectButton.isHidden = false
+        if let message { statusLabel.text = message }
+    }
+    /// True when this iPhone is sharing its connection (Personal Hotspot is serving a device).
+    private var hostingHotspot: Bool { UIDevice.current.userInterfaceIdiom == .phone && ReceiverConfiguration.personalHotspotAddress() != nil && !wiredMode }
+    private let resolutionControl = UISegmentedControl(items: ["960", "1280", "1600", "1920"])
+    private let interfaceSizeControl = UISegmentedControl(items: ["Larger", "Standard", "Smaller"])
+    private let frameRateControl = UISegmentedControl(items: ["30 fps", "60 fps"])
+    private var displayRows: [UIView] = []
+    private static let resolutionWidths = [960, 1280, 1600, 1920]
+    private static let interfaceWidthsMM = [130, 180, 260]   // Larger, Standard, Smaller
     private var remoteTarget: TDSCarKitReceiverBrowser.Target?
     private let modeControl = UISegmentedControl(items: ["Receive", "This iPhone", "Send to iPad"])
     private var modeCards: [UIButton] = []
@@ -70,7 +164,13 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     override var prefersHomeIndicatorAutoHidden: Bool { fullscreenContainer != nil }
     private var displayedVideo = false
     private var identity: AccessoryIdentity?
-    private var running = false
+    private var running = false {
+        didSet {
+            // Keep the app alive for as long as a connection exists, so reconnects made
+            // in the background survive too.
+            if running { keepAlive.start() } else { keepAlive.stop() }
+        }
+    }
     private var lines: [String] = []
     private var launchedTransportTest = false
 
@@ -92,6 +192,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        ConnectionPath.migrate()
         title = "TDS Car Kit"
         view.backgroundColor = .systemGroupedBackground
         navigationItem.leftBarButtonItem = UIBarButtonItem(image: UIImage(systemName: "questionmark.circle"), style: .plain,
@@ -197,7 +298,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         settingsStack.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 20, leading: 16, bottom: 20, trailing: 16)
         settingsStack.backgroundColor = .secondarySystemGroupedBackground; settingsStack.layer.cornerRadius = 20
         if !isPad { settingsStack.addArrangedSubview(browserStandbySection) }
-        driveControl.selectedSegmentIndex = (UserDefaults.standard.object(forKey: "rightHandDrive") as? Bool ?? true) ? 1 : 0
+        driveControl.selectedSegmentIndex = (UserDefaults.standard.object(forKey: "rightHandDrive") as? Bool ?? Self.regionDrivesOnLeft) ? 1 : 0
         driveControl.addTarget(self, action: #selector(driveChanged), for: .valueChanged)
         let driveLabel = UILabel(); driveLabel.text = "Driver’s seat"
         let driveStack = UIStackView(arrangedSubviews: [driveLabel, driveControl]); driveStack.axis = .vertical; driveStack.spacing = 8
@@ -210,6 +311,50 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         hotspotNote.font = .preferredFont(forTextStyle: .footnote); hotspotNote.textColor = .secondaryLabel; hotspotNote.numberOfLines = 0
         hotspotNote.text = "For iPhone hotspot: enable Personal Hotspot in Settings and connect the iPad to it. Keep a Wi-Fi profile saved here for the CarPlay handshake. Hotspot passwords are managed by iOS."
         settingsStack.addArrangedSubview(hotspotNote)
+        autoSwitch.isOn = UserDefaults.standard.object(forKey: "autoConnect") as? Bool ?? true
+        autoSwitch.addTarget(self, action: #selector(autoChanged), for: .valueChanged)
+        let autoLabel = UILabel(); autoLabel.numberOfLines = 0; autoLabel.font = .preferredFont(forTextStyle: .footnote)
+        autoLabel.text = isPad ? "Start the display automatically when the app opens" : "Connect to the iPad automatically"
+        let autoRow = UIStackView(arrangedSubviews: [autoLabel, autoSwitch]); autoRow.spacing = 12
+        settingsStack.insertArrangedSubview(autoRow, at: 1)
+        if isPad {
+            allowPairSwitch.isOn = false   // never persisted: opt in each time
+            let pairLabel = UILabel(); pairLabel.numberOfLines = 0; pairLabel.font = .preferredFont(forTextStyle: .footnote)
+            pairLabel.text = "Allow any device to pair (only if your iPhone is refused)"
+            let pairRow = UIStackView(arrangedSubviews: [pairLabel, allowPairSwitch]); pairRow.spacing = 12; pairRowView = pairRow
+            settingsStack.insertArrangedSubview(pairRow, at: 2)
+        } else {
+            securityControl.selectedSegmentIndex = (UserDefaults.standard.object(forKey: "wifiSecurityType") as? Int ?? 3) == 2 ? 0 : 1
+            securityControl.addTarget(self, action: #selector(securityChanged), for: .valueChanged)
+            let secLabel = UILabel(); secLabel.text = "Wi-Fi security"
+            let secNote = UILabel(); secNote.numberOfLines = 0; secNote.font = .preferredFont(forTextStyle: .footnote); secNote.textColor = .secondaryLabel
+            secNote.text = "Match your router. Choose WPA3 unless your network is WPA2-only."
+            let secRow = UIStackView(arrangedSubviews: [secLabel, securityControl, secNote]); secRow.axis = .vertical; secRow.spacing = 8; securityRowView = secRow
+            networkFields.append(secRow); settingsStack.addArrangedSubview(secRow)
+        }
+        if isPad {
+            let defaults = UserDefaults.standard
+            resolutionControl.selectedSegmentIndex = Self.resolutionWidths.firstIndex(of: defaults.object(forKey: "displayWidth") as? Int ?? 1280) ?? 1
+            interfaceSizeControl.selectedSegmentIndex = Self.interfaceWidthsMM.firstIndex(of: defaults.object(forKey: "displayPhysicalMM") as? Int ?? 180) ?? 1
+            frameRateControl.selectedSegmentIndex = (defaults.object(forKey: "displayFPS") as? Int ?? 30) == 60 ? 1 : 0
+            [resolutionControl, interfaceSizeControl, frameRateControl].forEach { $0.addTarget(self, action: #selector(displaySettingsChanged), for: .valueChanged) }
+            func row(_ title: String, _ control: UIView, _ note: String) -> UIView {
+                let label = UILabel(); label.text = title
+                let detail = UILabel(); detail.text = note; detail.numberOfLines = 0
+                detail.font = .preferredFont(forTextStyle: .footnote); detail.textColor = .secondaryLabel
+                let stack = UIStackView(arrangedSubviews: [label, control, detail]); stack.axis = .vertical; stack.spacing = 8
+                return stack
+            }
+            displayRows = [
+                row("Resolution (pixels wide)", resolutionControl, "Higher is sharper; lower is smoother on older iPads."),
+                row("Interface size", interfaceSizeControl, "How big CarPlay icons and text appear."),
+                row("Frame rate", frameRateControl, "60 fps is smoother but uses more battery and Wi-Fi."),
+                row("Settings button visibility", overlayOpacitySlider, "How visible the gear over CarPlay is (bottom corner, opposite the dock). Tap it for Pause and Settings. The TDS Car Kit icon on the CarPlay Home Screen does the same.")]
+            overlayOpacitySlider.minimumValue = 0.3; overlayOpacitySlider.maximumValue = 1
+            overlayOpacitySlider.value = defaults.object(forKey: "overlayOpacity") as? Float ?? 0.5
+            overlayOpacitySlider.addTarget(self, action: #selector(overlayOpacityChanged), for: .valueChanged)
+            for (offset, item) in displayRows.enumerated() { settingsStack.insertArrangedSubview(item, at: 3 + offset) }
+        }
         contentStack = stack
         orientationControl.selectedSegmentIndex = UserDefaults.standard.bool(forKey: "portraitDisplay") ? 1 : 0
         orientationControl.addTarget(self, action: #selector(orientationChanged), for: .valueChanged)
@@ -225,18 +370,126 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         wifiWhy.font = .preferredFont(forTextStyle: .subheadline)
         wifiWhy.adjustsFontForContentSizeCategory = true
         wifiWhy.textColor = .secondaryLabel
-        wifiWhy.text = "Why these Wi-Fi details? During CarPlay setup, this app gives iOS the network name and password for the connection. It does not join or create the network for you. The password stays in this device’s Keychain and can be removed below."
+        wifiWhy.text = "Why these Wi-Fi details? During CarPlay setup, this app gives iOS the network name and password for the connection. iOS joins this network for CarPlay, so enter the Wi-Fi both devices use. The password stays in this device’s Keychain and can be removed below."
         settingsStack.insertArrangedSubview(wifiWhy, at: 0)
         passwordStatus.font = .preferredFont(forTextStyle: .footnote); passwordStatus.numberOfLines = 0
         passwordStatus.textColor = .secondaryLabel
         forgetPasswordButton.setTitle("Forget saved Wi-Fi password", for: .normal)
         forgetPasswordButton.addTarget(self, action: #selector(forgetWiFiPassword), for: .touchUpInside)
         settingsStack.addArrangedSubview(passwordStatus); settingsStack.addArrangedSubview(forgetPasswordButton)
+        // Group the Setup screen by importance: switches first, then display, then Wi-Fi.
+        func header(_ text: String) -> UILabel {
+            let label = UILabel(); label.text = text.uppercased()
+            label.font = .preferredFont(forTextStyle: .footnote).withSize(13); label.textColor = .secondaryLabel
+            return label
+        }
+        func divider() -> UIView {
+            let line = UIView(); line.backgroundColor = .separator
+            line.heightAnchor.constraint(equalToConstant: 1 / UIScreen.main.scale).isActive = true
+            return line
+        }
+        var ordered: [UIView] = [header("General"), autoRow, networkFields[5]]                  // auto start/connect, play audio here
+        ordered += [divider(), header("Display"), driveRow, orientationRow] + displayRows
+        // Connection paths: each can be switched on or off. Beta paths live under Advanced.
+        func pathRow(_ path: ConnectionPath) -> UIView {
+            let toggle = UISwitch(); toggle.isOn = path.isOn
+            toggle.accessibilityLabel = path.title
+            toggle.addAction(UIAction { [weak self, weak toggle] _ in
+                guard let self, let toggle else { return }
+                path.isOn = toggle.isOn; self.log("\(path.title): \(toggle.isOn ? "on" : "off")"); self.modeChanged()
+            }, for: .valueChanged)
+            pathSwitches[path] = toggle
+            let title = UILabel(); title.text = path.title; title.numberOfLines = 0
+            let note = UILabel(); note.text = path.detail; note.numberOfLines = 0
+            note.font = .preferredFont(forTextStyle: .footnote); note.textColor = .secondaryLabel
+            let texts = UIStackView(arrangedSubviews: [title, note]); texts.axis = .vertical; texts.spacing = 2
+            let row = UIStackView(arrangedSubviews: [texts, toggle]); row.spacing = 12; row.alignment = .center
+            pathRows[path] = row
+            return row
+        }
+        homeRows = [wifiWhy, networkButton, networkFields[2], networkFields[3], networkFields[4], passwordStatus, forgetPasswordButton]
+        if isPad {
+            ordered += [divider(), header("Wi-Fi for CarPlay")] + homeRows + [hotspotNote]
+        } else {
+            routerSSIDField.text = TravelRouter.ssid
+            routerSSIDField.autocapitalizationType = .none; routerSSIDField.autocorrectionType = .no
+            routerPasswordField.isSecureTextEntry = true
+            routerPasswordField.text = (try? WiFiCredentials.password(for: TravelRouter.ssid)) ?? nil
+            routerSSIDField.addAction(UIAction { [weak self] _ in
+                guard let self else { return }
+                TravelRouter.ssid = (self.routerSSIDField.text ?? "").trimmingCharacters(in: .whitespaces)
+                self.routerPasswordField.text = (try? WiFiCredentials.password(for: TravelRouter.ssid)) ?? nil
+            }, for: .editingChanged)
+            routerPasswordField.addAction(UIAction { [weak self] _ in self?.saveRouterPassword() }, for: .editingDidEnd)
+            let routerNote = UILabel(); routerNote.numberOfLines = 0
+            routerNote.font = .preferredFont(forTextStyle: .footnote); routerNote.textColor = .secondaryLabel
+            routerNote.text = "Set the router up once with any network name and password, join it on both the iPhone and the iPad, then enter it here. Leave the password empty if the router has none. TDS Car Kit uses it automatically whenever this iPhone is on it."
+            routerRows = [field(routerSSIDField, title: "Router network name"), field(routerPasswordField, title: "Router password"), routerNote]
+            let section = header("Connection paths"); pathHeader = section
+            ordered += [divider(), section, pathRow(.homeWiFi)] + homeRows
+            ordered += [pathRow(.travelRouter)] + routerRows + [hotspotNote]
+        }
+        // Rarely needed options live under a collapsed Advanced section.
+        var advanced: [UIView] = [networkFields[0], networkFields[1]]                           // receiver name, IP address
+        if let securityRowView { advanced.append(securityRowView) }
+        if let pairRowView { advanced.append(pairRowView) }
+        advanced.append(bluetoothSetupRow)
+        if !isPad { advanced.append(browserStandbySection) }
+        // Beta: unproven connection paths, hidden until switched on here.
+        betaSwitch.isOn = ConnectionPath.betaUnlocked
+        betaSwitch.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            ConnectionPath.betaUnlocked = self.betaSwitch.isOn
+            if !self.betaSwitch.isOn { ConnectionPath.piBridge.isOn = false; ConnectionPath.usbCable.isOn = false
+                self.pathSwitches[.piBridge]?.isOn = false; self.pathSwitches[.usbCable]?.isOn = false }
+            self.modeChanged()
+        }, for: .valueChanged)
+        let betaLabel = UILabel(); betaLabel.numberOfLines = 0; betaLabel.text = "Show beta connection paths"
+        let betaRow = UIStackView(arrangedSubviews: [betaLabel, betaSwitch]); betaRow.spacing = 12
+        advanced += [header("Beta"), betaRow]
+        if isPad {
+            piHostField.text = PiBridgeSettings.host
+            piHostField.autocapitalizationType = .none; piHostField.autocorrectionType = .no; piHostField.keyboardType = .URL
+            piHostField.addAction(UIAction { [weak self] _ in
+                let value = (self?.piHostField.text ?? "").trimmingCharacters(in: .whitespaces)
+                PiBridgeSettings.host = value.isEmpty ? "carkit-pi.local" : value
+            }, for: .editingDidEnd)
+            let hostRow = field(piHostField, title: "Pi bridge address"); piHostRow = hostRow
+            betaRows = [pathRow(.piBridge), hostRow]
+        } else {
+            betaRows = [pathRow(.usbCable)]
+        }
+        advanced += betaRows
+        advancedRows = advanced
+        let advancedToggle = UIButton(type: .system)
+        advancedToggle.setTitle("Show advanced settings", for: .normal)
+        advancedToggle.contentHorizontalAlignment = .leading
+        advancedToggle.addAction(UIAction { [weak self, weak advancedToggle] _ in
+            guard let self else { return }
+            self.advancedShown.toggle()
+            advancedToggle?.setTitle(self.advancedShown ? "Hide advanced settings" : "Show advanced settings", for: .normal)
+            self.modeChanged()
+        }, for: .touchUpInside)
+        ordered += [divider(), advancedToggle] + advanced
+        settingsStack.arrangedSubviews.forEach { settingsStack.removeArrangedSubview($0); $0.removeFromSuperview() }
+        ordered.forEach { settingsStack.addArrangedSubview($0) }
         startButton.configuration = .filled(); startButton.setTitle("Start receiver", for: .normal)
         startButton.addTarget(self, action: #selector(toggleReceiver), for: .touchUpInside)
         startButton.configuration?.cornerStyle = .large
         startButton.configuration?.contentInsets = NSDirectionalEdgeInsets(top: 18, leading: 24, bottom: 18, trailing: 24)
         stack.addArrangedSubview(startButton)
+        stopButton.configuration = .bordered(); stopButton.configuration?.cornerStyle = .large
+        stopButton.configuration?.contentInsets = NSDirectionalEdgeInsets(top: 14, leading: 24, bottom: 14, trailing: 24)
+        stopButton.setTitle("Stop", for: .normal); stopButton.tintColor = .systemRed
+        stopButton.addTarget(self, action: #selector(stopEverything), for: .touchUpInside)
+        stopButton.isHidden = true
+        stack.addArrangedSubview(stopButton)
+        reconnectButton.configuration = .bordered(); reconnectButton.configuration?.cornerStyle = .large
+        reconnectButton.configuration?.contentInsets = NSDirectionalEdgeInsets(top: 14, leading: 24, bottom: 14, trailing: 24)
+        reconnectButton.setTitle("Reconnect", for: .normal)
+        reconnectButton.addTarget(self, action: #selector(reconnect), for: .touchUpInside)
+        reconnectButton.isHidden = true
+        stack.insertArrangedSubview(reconnectButton, at: stack.arrangedSubviews.firstIndex(of: stopButton) ?? stack.arrangedSubviews.count)
         videoSurface.isHidden = true
         videoHeight = videoSurface.heightAnchor.constraint(equalTo: videoSurface.widthAnchor, multiplier: displayAspectHeight)
         videoHeight.priority = .defaultLow
@@ -330,8 +583,17 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         selectTab(0)
         receiver.onLog = { [weak self] in self?.log($0) }; bluetooth.onLog = { [weak self] in self?.log($0) }
         receiver.onControlConnected = { [weak self] in self?.sameDevice.didConnectControl() }
-        receiver.onVideo = { [weak self] data in
+        let videoHandler: (Data, Bool) -> Void = { [weak self] data, fromPi in
             guard let self, self.running else { return }
+            if self.videoFromPi != fromPi {
+                self.videoFromPi = fromPi
+                self.log(fromPi ? "Showing the picture from the Pi bridge" : "Showing this iPhone's CarPlay")
+            }
+            // The display layer cannot render in the background; skip until we return
+            // (foregrounded() asks for a fresh frame).
+            guard UIApplication.shared.applicationState != .background else { return }
+            self.lastVideoAt = Date(); self.keyframeAskedAt = nil
+            if !self.reconnectButton.isHidden { self.reconnectButton.isHidden = true; self.showStalled(false) }
             self.webDisplay.receiveVideo(data)
             do {
                 try self.videoSurface.enqueue(accessUnit: data)
@@ -339,12 +601,24 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 if !self.displayedVideo {
                     self.displayedVideo = true; self.statusLabel.text = "Receiving CarPlay video"
                     self.fullscreenButton.isHidden = false
+                    self.navigationItem.rightBarButtonItem = UIBarButtonItem(title: "Back to CarPlay", style: .done,
+                        target: self, action: #selector(self.backToCarPlay))
                     self.log("Video data delivered to the native display layer")
+                    self.startWatchdog()
+                    self.tellOther(SessionControl.statePrefix + "streaming")
+                    // Insurance against a corrupt first picture: ask for clean frames as video starts.
+                    for delay in [0.5, 2.0] {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.requestKeyFrame() }
+                    }
                     if UIDevice.current.userInterfaceIdiom == .pad { self.showFullscreen() }
                 }
             } catch { self.log("Video display error: \(error)") }
         }
+        receiver.onVideo = { videoHandler($0, false) }
+        piBridge.onVideo = { videoHandler($0, true) }
+        piBridge.onLog = { [weak self] in self?.log($0) }
         videoSurface.onLog = { [weak self] in self?.log($0) }
+        videoSurface.onNeedsKeyframe = { [weak self] in self?.requestKeyFrame() }
         receiver.onPCM = { [weak self] in self?.webDisplay.receiveAudio($0) }
         webDisplay.onTouch = { [weak self] x, y, down in self?.receiver.touch(x: x, y: y, down: down) }
         webDisplay.onLog = { [weak self] in self?.log($0) }
@@ -358,6 +632,14 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             self.webAddress.text = "Browser link: \(self.webURL!)\nOpen on the same Wi-Fi, then tap Connect CarPlay in the browser."
             self.webAddress.isHidden = false
             self.copyWebAddressButton.isHidden = false
+        }
+        webDisplay.onPINChanged = { [weak self] in
+            DispatchQueue.main.async {
+                guard let self, let url = self.webURL, let range = url.range(of: "?pin=") else { return }
+                self.webURL = String(url[..<range.upperBound]) + self.webDisplay.pin
+                self.webAddress.text = "Browser link: \(self.webURL!)\nOpen on the same Wi-Fi, then tap Connect CarPlay in the browser."
+                self.log("Browser code changed after repeated wrong attempts")
+            }
         }
         webDisplay.onConnect = { [weak self] size in
             guard let self else { return }
@@ -376,9 +658,39 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             }
         }
         videoSurface.onTouch = { [weak self] point, down in
+            if let self, self.videoFromPi, let size = self.videoSurface.pixelSize, size.width > 1, size.height > 1 {
+                let action: UInt8 = down ? (self.piTouchDown ? 1 : 0) : 2
+                self.piTouchDown = down
+                self.piBridge.touch(x: point.x / (size.width - 1), y: point.y / (size.height - 1), action: action)
+                return
+            }
             self?.receiver.touch(x: UInt16(clamping: Int(point.x)), y: UInt16(clamping: Int(point.y)), down: down)
         }
         receiver.onFailure = { [weak self] in self?.stop() }
+        receiver.onPairingRefused = { [weak self] in
+            self?.statusLabel.text = "Blocked a pairing attempt from a device that is not using TDS Car Kit."
+        }
+        receiver.onPeerChanged = { [weak self] peer in
+            guard let self else { return }
+            self.sessionPeer = peer
+            if let peer { UserDefaults.standard.set(SessionControl.norm(peer), forKey: "lastPhoneAddress") }
+        }
+        receiver.onSessionsEnded = { [weak self] in
+            guard let self, self.running, self.displayedVideo else { return }
+            self.log("CarPlay session closed")
+            self.ownedByReceiver = false
+            self.stop()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                guard let self, !self.running, !self.paused, !self.userStopped, self.autoSwitch.isOn, self.identity != nil else { return }
+                self.toggleReceiver()
+            }
+        }
+        receiver.onScreenOwnedByReceiver = { [weak self] owned in
+            guard let self else { return }
+            self.ownedByReceiver = owned
+            self.log(owned ? "TDS Car Kit icon tapped in CarPlay" : "CarPlay took the screen back")
+            if owned { self.showCarKitPanel() } else { self.hideCarKitPanel() }
+        }
         bluetooth.onFailure = { [weak self] message in
             self?.stop()
             self?.statusLabel.text = message
@@ -393,26 +705,32 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             guard let self, !self.running, self.modeControl.selectedSegmentIndex == 2 else { return }
             if let selected = self.remoteTarget, !targets.contains(selected) { self.remoteTarget = nil }
             self.receiverPicker.isEnabled = !targets.isEmpty
-            self.receiverPicker.setTitle(self.remoteTarget.map { "\($0.name) · \($0.address)" }
+            self.receiverPicker.setTitle(self.remoteTarget.map { $0.name }
                 ?? (targets.isEmpty ? "Searching for iPad receivers…" : "Choose iPad receiver"), for: .normal)
             self.receiverPicker.menu = UIMenu(children: targets.map { target in
-                UIAction(title: target.name, subtitle: "\(target.address):\(target.port)") { [weak self] _ in
+                UIAction(title: target.name) { [weak self] _ in
                     self?.remoteTarget = target
-                    self?.receiverPicker.setTitle("\(target.name) · \(target.address)", for: .normal)
+                    self?.receiverPicker.setTitle(target.name, for: .normal)
                 }
             })
+            self.autoConnectIfPossible(targets)
         }
         sameDevice.onStage = { [weak self] message in
             guard let self else { return }
             if self.modeControl.selectedSegmentIndex == 2 {
                 self.statusLabel.text = message.contains("requested")
-                    ? "Connection requested · keep this app open" : "Connecting to your iPad…"
+                    ? "Connecting to \(self.remoteTarget?.name ?? "your iPad")…" : "Connecting to \(self.remoteTarget?.name ?? "your iPad")…"
             } else { self.statusLabel.text = "Connecting CarPlay…" }
         }
         sameDevice.onLog = { [weak self] in self?.log($0) }
         sameDevice.onFinished = { [weak self] message in
-            self?.stop()
-            self?.statusLabel.text = message
+            guard let self else { return }
+            self.stop()
+            self.statusLabel.text = Self.plainError(message)
+            self.log("Connection ended: \(message)")
+            self.reconnectButton.isHidden = false
+            if message.contains("rejected") { self.log("Not retrying: iOS rejected the accessory"); return }
+            self.scheduleRetry("Connection ended")
         }
         loadIdentity()
         loadWiFiPassword()
@@ -427,6 +745,18 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         #endif
         NotificationCenter.default.addObserver(self, selector: #selector(foregrounded), name: UIApplication.willEnterForegroundNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(backgrounded), name: UIApplication.didEnterBackgroundNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(handleCommand(_:)), name: CarKitCommands.notification, object: nil)
+        keepAlive.onLog = { [weak self] in self?.log($0) }
+        sessionControl.onLog = { [weak self] in self?.log($0) }
+        sessionControl.onCommand = { [weak self] command, sender in self?.handleControl(command, from: sender) }
+        if UIDevice.current.userInterfaceIdiom == .pad { receiver.pairingWindow = pairingWindow }
+        sessionControl.start()
+        watchBrowser.onTargets = { [weak self] targets in self?.watchedTargetsChanged(targets) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+            guard let self else { return }
+            if let command = CarKitCommands.pending { CarKitCommands.pending = nil; self.perform(command) }
+            else { self.autoStartReceiverIfNeeded() }
+        }
     }
     private func field(_ input: UITextField, title: String) -> UIView {
         let label = UILabel(); label.text = title; label.font = .preferredFont(forTextStyle: .caption1)
@@ -444,8 +774,13 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         let portrait = UIDevice.current.userInterfaceIdiom == .pad && orientationControl.selectedSegmentIndex == 1
         let aspect = displayAspectHeight
         config.rightHandDrive = driveControl.selectedSegmentIndex == 1
-        config.width = portrait ? Int((1280 / aspect / 16).rounded()) * 16 : 1280
-        config.height = portrait ? 1280 : Int((1280 * aspect / 16).rounded()) * 16
+        let base = Double(UIDevice.current.userInterfaceIdiom == .pad ? Self.resolutionWidths[max(0, resolutionControl.selectedSegmentIndex)] : 1280)
+        config.width = portrait ? Int((base / aspect / 16).rounded()) * 16 : Int(base)
+        config.height = portrait ? Int(base) : Int((base * aspect / 16).rounded()) * 16
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            config.physicalWidthMM = Self.interfaceWidthsMM[max(0, interfaceSizeControl.selectedSegmentIndex)]
+            config.maxFPS = frameRateControl.selectedSegmentIndex == 1 ? 60 : 30
+        }
         if let requested = browserRequestedSize {
             let scale = min(1, 1920 / requested.width, 1200 / requested.height)
             config.width = max(320, Int((requested.width * scale / 16).rounded()) * 16)
@@ -479,6 +814,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             button.accessibilityTraits = selected ? [.button, .selected] : [.button]
         }
         if index == 2 { logView.text = lines.joined(separator: "\n") }
+        if index == 0, displayedVideo, running, UIDevice.current.userInterfaceIdiom == .pad { showFullscreen() }
     }
     @objc private func selectTabButton(_ sender: UIButton) { selectTab(sender.tag) }
     @objc private func dismissKeyboard() { view.endEditing(true) }
@@ -517,19 +853,32 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         videoSurface.translatesAutoresizingMaskIntoConstraints = false
         let settings = UIButton(type: .system); settings.configuration = .filled()
         settings.setImage(UIImage(systemName: "gearshape.fill"), for: .normal)
-        settings.accessibilityLabel = "TDS Car Kit settings"
-        settings.addTarget(self, action: #selector(showConnectionSettings), for: .touchUpInside)
+        settings.alpha = CGFloat(UserDefaults.standard.object(forKey: "overlayOpacity") as? Float ?? 0.5)
+        settings.tag = 7701
+        settings.accessibilityLabel = "TDS Car Kit menu"
+        settings.showsMenuAsPrimaryAction = true
+        settings.menu = UIMenu(children: [
+            UIAction(title: "Back to CarPlay", image: UIImage(systemName: "car")) { [weak self] _ in self?.backToCarPlay() },
+            UIAction(title: "Pause CarPlay", image: UIImage(systemName: "pause.circle")) { [weak self] _ in self?.pauseConnection() },
+            UIAction(title: "Reconnect", image: UIImage(systemName: "arrow.clockwise")) { [weak self] _ in self?.reconnect() },
+            UIAction(title: "Stop", image: UIImage(systemName: "stop.circle"), attributes: .destructive) { [weak self] _ in self?.stopEverything() },
+            UIAction(title: "Settings", image: UIImage(systemName: "gearshape")) { [weak self] _ in self?.showConnectionSettings() }])
         settings.translatesAutoresizingMaskIntoConstraints = false; container.addSubview(settings)
+        NSLayoutConstraint.activate([settings.widthAnchor.constraint(equalToConstant: 44), settings.heightAnchor.constraint(equalToConstant: 44)])
         fullscreenConstraints = [container.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             container.trailingAnchor.constraint(equalTo: view.trailingAnchor), container.topAnchor.constraint(equalTo: view.topAnchor),
             container.bottomAnchor.constraint(equalTo: view.bottomAnchor), videoSurface.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             videoSurface.trailingAnchor.constraint(equalTo: container.trailingAnchor), videoSurface.topAnchor.constraint(equalTo: container.topAnchor),
             videoSurface.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-            settings.topAnchor.constraint(equalTo: container.safeAreaLayoutGuide.topAnchor, constant: 8),
-            settings.trailingAnchor.constraint(equalTo: container.safeAreaLayoutGuide.trailingAnchor, constant: -8)]
+            settings.bottomAnchor.constraint(equalTo: container.safeAreaLayoutGuide.bottomAnchor, constant: -8),
+            // Opposite the CarPlay dock: the dock sits on the driver's side.
+            driveControl.selectedSegmentIndex == 1
+                ? settings.leadingAnchor.constraint(equalTo: container.safeAreaLayoutGuide.leadingAnchor, constant: 8)
+                : settings.trailingAnchor.constraint(equalTo: container.safeAreaLayoutGuide.trailingAnchor, constant: -8)]
         NSLayoutConstraint.activate(fullscreenConstraints)
         navigationController?.setNavigationBarHidden(true, animated: false)
         setNeedsStatusBarAppearanceUpdate(); setNeedsUpdateOfHomeIndicatorAutoHidden()
+        if ownedByReceiver { showCarKitPanel() }
         if UIDevice.current.userInterfaceIdiom == .pad {
             setNeedsUpdateOfSupportedInterfaceOrientations()
             view.window?.windowScene?.requestGeometryUpdate(.iOS(interfaceOrientations: supportedInterfaceOrientations)) { [weak self] _ in
@@ -563,7 +912,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private func refreshNetworkSummary() {
         if UIDevice.current.userInterfaceIdiom == .phone, ReceiverConfiguration.personalHotspotAddress() != nil {
             let saved = !(ssidField.text ?? "").isEmpty && (!(passwordField.text ?? "").isEmpty || openNetworkSwitch.isOn)
-            networkSummary.text = saved ? "Personal Hotspot detected · saved CarPlay profile ready" : "Personal Hotspot detected · save a Wi-Fi profile in Settings first"
+            _ = saved; networkSummary.text = "This iPhone is sharing its Personal Hotspot. CarPlay needs both devices on the same Wi-Fi instead."
         } else if needsNetworkDetails, let ssid = ssidField.text, !ssid.isEmpty {
             networkSummary.text = "CarPlay network: \(ssid)"
         } else { networkSummary.text = "Your iPhone will find this display as “\(nameField.text ?? "TDS Car Kit")”." }
@@ -592,17 +941,24 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         NEHotspotNetwork.fetchCurrent { [weak self] network in
             DispatchQueue.main.async {
                 guard let self else { return }; self.fetchingNetwork = false
+                self.currentSSID = network?.ssid
                 guard !self.running, self.ssidField.text == previousSSID else { return }
                 guard let network else {
                     if requestPermission { self.networkSummary.text = "Wi-Fi name unavailable. Keep the saved profile or enter it manually." }
                     return
                 }
-                if self.ssidField.text != network.ssid {
+                if self.ssidField.text != network.ssid, network.ssid != TravelRouter.ssid {
                     self.ssidField.text = network.ssid; self.networkNameChanged(); self.loadWiFiPassword()
                 }
                 self.refreshNetworkSummary()
             }
         }
+    }
+    private func saveRouterPassword() {
+        let ssid = TravelRouter.ssid
+        guard !ssid.isEmpty else { return }
+        do { try WiFiCredentials.save(routerPasswordField.text ?? "", for: ssid); log("Travel router details saved in Keychain") }
+        catch { statusLabel.text = "Could not save the router password securely. Please retry." }
     }
     @objc private func forgetWiFiPassword() {
         do {
@@ -611,9 +967,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         } catch { passwordStatus.text = "Could not remove the saved password." }
     }
     private func saveSettings(_ config: ReceiverConfiguration) -> Bool {
-        do { if needsNetworkDetails { try WiFiCredentials.save(config.password, for: config.ssid) } }
+        let isHome = config.ssid == (ssidField.text ?? "") && !config.ssid.isEmpty
+        do { if needsNetworkDetails && isHome { try WiFiCredentials.save(config.password, for: config.ssid) } }
         catch { statusLabel.text = "Could not save the Wi-Fi password securely. Please retry."; return false }
-        if needsNetworkDetails {
+        if needsNetworkDetails && isHome {
             passwordStatus.text = "Wi-Fi password saved in Keychain"
             UserDefaults.standard.set(config.ssid, forKey: "wifiSSID")
             UserDefaults.standard.set(Int(config.wifiChannel), forKey: "wifiChannel")
@@ -636,24 +993,48 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
     }
     @objc private func toggleReceiver() {
-        if running { stop(); return }
+        if running {
+            // Pause is the main button while connected; Stop is the separate button below it.
+            if modeControl.selectedSegmentIndex == 2 || UIDevice.current.userInterfaceIdiom == .pad { pauseConnection() } else { stop() }
+            return
+        }
+        if paused || userStopped { resumeConnection(); return }
         if !running, modeControl.selectedSegmentIndex != 2 {
             ipField.text = ReceiverConfiguration.personalHotspotAddress() ?? ReceiverConfiguration.localIPv4Addresses().first
         }
         let savedChannel = UInt8(channelField.text ?? "") ?? 36
         let channel: UInt8 = (1...196).contains(savedChannel) ? savedChannel : 36
-        guard !needsNetworkDetails || openNetworkSwitch.isOn || !(passwordField.text ?? "").isEmpty else {
+        guard modeControl.selectedSegmentIndex == 2 || !needsNetworkDetails || openNetworkSwitch.isOn || !(passwordField.text ?? "").isEmpty else {
             statusLabel.text = "Enter the Wi-Fi password, or select Open network if it has no password."
             revealSettings(); passwordField.becomeFirstResponder(); return
         }
         let password = !needsNetworkDetails || openNetworkSwitch.isOn ? "" : (passwordField.text ?? "")
         if modeControl.selectedSegmentIndex == 2 {
+            // CarPlay over Wi-Fi needs a network both devices are joined to. While this
+            // iPhone hosts the hotspot it is not on any Wi-Fi network, and iOS would turn
+            // Wi-Fi on by itself to look for the network we name (dropping the hotspot).
+            guard !hostingHotspot else {
+                statusLabel.text = "This iPhone is sharing its Personal Hotspot, so it isn't on a Wi-Fi network iOS can use for CarPlay. Put both devices on the same Wi-Fi (a home network or a travel router)."
+                log("Not requesting CarPlay: this iPhone is hosting a Personal Hotspot")
+                return
+            }
             guard let identity, let target = remoteTarget else {
                 statusLabel.text = "Choose the iPad receiver first. Keep both devices on the same Wi-Fi."; return
             }
-            let config = ReceiverConfiguration(name: target.name, address: target.address,
-                ssid: ssidField.text ?? "", password: password, port: target.port,
+            let network = chosenNetwork()
+            guard network != nil || wiredMode else {
+                statusLabel.text = ConnectionPath.homeWiFi.isOn || ConnectionPath.travelRouter.isOn
+                    ? "Enter the Wi-Fi details for home Wi-Fi or the travel router in Setup."
+                    : "Turn on a connection path in Setup (home Wi-Fi or travel router)."
+                revealSettings(); return
+            }
+            if let network { log("Connection path: \(network.label)") }
+            var config = ReceiverConfiguration(name: target.name, address: target.address,
+                ssid: network?.ssid ?? "", password: network?.password ?? "", port: target.port,
                 wifiChannel: channel, audioEnabled: false, deviceID: target.deviceID)
+            config.wifiSecurityType = securityControl.selectedSegmentIndex == 0 ? 2 : 3
+            config.wiredOnly = wiredMode
+            if wiredMode { log("Connection path: USB cable (beta), sending only the cable address \(target.address)") }
             do { try config.validate(requiresLocalAddress: false) } catch {
                 revealSettings(); statusLabel.text = error.localizedDescription; return
             }
@@ -661,10 +1042,19 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             view.endEditing(true); running = true; modeControl.isEnabled = false; setEditing(false)
             receiverPicker.isEnabled = false; receiverBrowser.stop()
             UIApplication.shared.isIdleTimerDisabled = true
-            startButton.setTitle("Stop iPad connection", for: .normal)
+            startButton.setTitle("Pause CarPlay", for: .normal); stopButton.isHidden = false
             if browserStandbySwitch.isOn { webDisplay.setReceiverState("busy", message: "An iPad connection is active. Stop it in the iPhone app first.") }
             log("Requesting this iPhone’s CarPlay on \(target.name) at \(target.address):\(target.port)")
-            sameDevice.start(configuration: config, identity: identity, expectsLocalControl: false)
+            UserDefaults.standard.set(target.deviceID, forKey: "lastReceiverID")
+            UserDefaults.standard.set(target.address, forKey: "lastReceiverAddress")
+            stableTimer?.invalidate()
+            stableTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: false) { [weak self] _ in self?.retryCount = 0 }
+            watchedTargetLost = false; watchBrowser.start()
+            // Announce this phone first so the iPad lets it pair, then request CarPlay.
+            SessionControl.sendHello(to: target.address) { [weak self] _ in
+                guard let self, self.running else { return }
+                self.sameDevice.start(configuration: config, identity: identity, expectsLocalControl: false)
+            }
             return
         }
         if modeControl.selectedSegmentIndex == 1 {
@@ -679,7 +1069,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             guard saveSettings(config) else { return }
             view.endEditing(true)
             running = true; modeControl.isEnabled = false; setEditing(false)
-            startButton.setTitle("Stop receiver", for: .normal)
+            startButton.setTitle("Pause CarPlay", for: .normal); stopButton.isHidden = false
             statusLabel.text = "Starting local CarPlay receiver…"
             UIApplication.shared.isIdleTimerDisabled = true
             webDisplay.size = CGSize(width: config.width, height: config.height)
@@ -698,6 +1088,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         var config = ReceiverConfiguration(name: nameField.text ?? "TDS Car Kit", address: ipField.text ?? "",
             ssid: ssidField.text ?? "", password: password, wifiChannel: channel, audioEnabled: audioSwitch.isOn, deviceID: ReceiverConfiguration.persistentDeviceID())
         configureDisplay(&config)
+        config.allowNewController = allowPairSwitch.isOn
         do { try config.validate(requiresWiFiCredentials: needsNetworkDetails) } catch {
             statusLabel.text = error.localizedDescription
             log("Cannot start: \(error.localizedDescription)")
@@ -706,21 +1097,34 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
         guard saveSettings(config) else { return }
         view.endEditing(true)
-        running = true; modeControl.isEnabled = false; setEditing(false); startButton.setTitle("Stop receiver", for: .normal)
+        running = true; modeControl.isEnabled = false; setEditing(false); startButton.setTitle("Pause CarPlay", for: .normal); stopButton.isHidden = false
         UIApplication.shared.isIdleTimerDisabled = true; statusLabel.text = "Starting native listener…"
-        webDisplay.size = CGSize(width: config.width, height: config.height)
-        webDisplay.start()
-        webDisplay.setReceiverState("starting", message: "Waiting for CarPlay video…")
+        if UIDevice.current.userInterfaceIdiom != .pad {
+            webDisplay.size = CGSize(width: config.width, height: config.height)
+            webDisplay.start()
+            webDisplay.setReceiverState("starting", message: "Waiting for CarPlay video…")
+        }
         receiver.onListening = { [weak self] port in
             guard let self, self.running else { return }
             var live = config; live.port = port
             self.statusLabel.text = "Waiting for your iPhone"
+            self.waitingCheck?.cancel()
+            let check = DispatchWorkItem { [weak self] in
+                guard let self, self.running, !self.displayedVideo else { return }
+                self.showProblem("Still waiting for your iPhone. Make sure both devices are on the same Wi-Fi, then open TDS Car Kit on the iPhone.")
+            }
+            self.waitingCheck = check
+            DispatchQueue.main.asyncAfter(deadline: .now() + 20, execute: check)
             if self.bluetoothSetupSwitch.isOn { self.bluetooth.start(configuration: live) }
         }
         receiver.start(configuration: config, identity: identity)
+        if UIDevice.current.userInterfaceIdiom == .pad, ConnectionPath.betaUnlocked, ConnectionPath.piBridge.isOn {
+            log("Pi bridge (beta): looking for it at \(PiBridgeSettings.host)")
+            piBridge.start(host: PiBridgeSettings.host, width: config.width, height: config.height, fps: config.maxFPS)
+        }
     }
     private func stop() {
-        hideFullscreen(); fullscreenButton.isHidden = true
+        hideFullscreen(); fullscreenButton.isHidden = true; navigationItem.rightBarButtonItem = nil
         displayedVideo = false; videoSurface.reset(); videoSurface.isHidden = true
         if browserRequestedSize != nil {
             videoHeight.isActive = false
@@ -728,6 +1132,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             videoHeight.priority = .defaultLow
             videoHeight.isActive = true
         }
+        watchBrowser.stop(); stableTimer?.invalidate(); lostCheck?.cancel()
+        watchdog?.invalidate(); watchdog = nil
+        piBridge.stop(); videoFromPi = false; piTouchDown = false
         running = false; receiver.onListening = nil; bluetooth.stop(); sameDevice.stop(); controlBrowser.stop(); receiver.stop()
         browserRequestedSize = nil
         webDisplay.resetStream()
@@ -764,11 +1171,14 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         explanation.text = remote ? "Choose your iPad and send CarPlay to its screen."
             : local ? "Display CarPlay here or in your car’s web browser." : "Navigation, music and touch control from your iPhone."
         connectionHelp.text = remote
-            ? "Use the same Wi-Fi, or connect the iPad to this iPhone’s Personal Hotspot."
+            ? "Both devices must be on the same Wi-Fi: your home network or a travel router in the car. This iPhone’s own Personal Hotspot won’t work."
             : local ? "Start CarPlay here, then open the browser link shown below on the same Wi-Fi. Keep this app open."
-            : "Start the display here, then open TDS Car Kit on your iPhone to connect."
+            : "Open TDS Car Kit on your iPhone. Both devices must be on the same Wi-Fi — not the iPhone’s Personal Hotspot."
         driveRow.isHidden = remote
-        hotspotNote.isHidden = !needsNetworkDetails
+        let pad = UIDevice.current.userInterfaceIdiom == .pad
+        roleSection.isHidden = pad || running || paused
+        explanation.isHidden = pad
+        hotspotNote.isHidden = true   // hotspot hosting can't carry CarPlay
         wifiWhy.isHidden = !needsNetworkDetails
         networkButton.isHidden = !needsNetworkDetails || !canDetectWiFiName
         refreshNetworkSummary()
@@ -782,10 +1192,30 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         startButton.isEnabled = identity != nil
         startButton.setTitle(remote ? "Connect to iPad" : local ? "Start on this iPhone" : "Start CarPlay display", for: .normal)
         statusLabel.text = identity == nil ? "Setup required" : remote ? "Choose your display" : "Ready"
+        stopButton.isHidden = !(running || paused)
+        if !running { waitingCheck?.cancel() }
+        if !advancedShown { advancedRows.forEach { $0.isHidden = true } }
+        else {
+            // Rows that the mode logic above doesn't manage become visible when expanded.
+            let managed: [UIView] = [networkFields[0], networkFields[1], bluetoothSetupRow] + betaRows
+            advancedRows.filter { row in !managed.contains { $0 === row } }.forEach { $0.isHidden = false }
+        }
+        betaRows.forEach { $0.isHidden = !(advancedShown && ConnectionPath.betaUnlocked) }
+        if let piHostRow { piHostRow.isHidden = !(advancedShown && ConnectionPath.betaUnlocked && ConnectionPath.piBridge.isOn) }
+        if !pad {
+            // Each path's details show only while that path is on (and only when sending to an iPad).
+            pathHeader?.isHidden = !remote
+            pathRows[.homeWiFi]?.isHidden = !remote; pathRows[.travelRouter]?.isHidden = !remote
+            if remote && !ConnectionPath.homeWiFi.isOn { homeRows.forEach { $0.isHidden = true } }
+            routerRows.forEach { $0.isHidden = !remote || !ConnectionPath.travelRouter.isOn }
+        }
+        if paused { startButton.setTitle("Resume CarPlay", for: .normal); statusLabel.text = "Paused" }
+        else if userStopped { statusLabel.text = "Stopped" }
         refreshCurrentNetwork(requestPermission: false)
     }
     private func setEditing(_ value: Bool) {
-        [nameField, ipField, ssidField, passwordField, channelField].forEach { $0.isEnabled = value }
+        [nameField, ipField, ssidField, passwordField, channelField, routerSSIDField, routerPasswordField, piHostField].forEach { $0.isEnabled = value }
+        pathSwitches.values.forEach { $0.isEnabled = value }; betaSwitch.isEnabled = value
         openNetworkSwitch.isEnabled = value
         audioSwitch.isEnabled = value
         orientationControl.isEnabled = value
@@ -796,15 +1226,340 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         modeCards.forEach { $0.isEnabled = value }
     }
     @objc private func foregrounded() {
-        guard !running else { return }
+        sessionControl.start()
+        if running {
+            // The video layer fails while in the background; ask for a fresh frame.
+            videoSurface.recover()
+            return
+        }
         ipField.text = ReceiverConfiguration.personalHotspotAddress() ?? ReceiverConfiguration.localIPv4Addresses().first
+        autoConnectPending = true; retryCount = 0
         modeChanged()
         if browserStandbySwitch.isOn { webDisplay.start() }
+        autoStartReceiverIfNeeded()
     }
     @objc private func backgrounded() {
-        if running { stop() }
+        if running { return }   // stay connected; the keep-alive is already running
         webDisplay.stop(); webURL = nil; webAddress.isHidden = true; copyWebAddressButton.isHidden = true
         receiverBrowser.stop()
+    }
+    @objc private func autoChanged() {
+        UserDefaults.standard.set(autoSwitch.isOn, forKey: "autoConnect")
+        if autoSwitch.isOn { autoConnectPending = true; autoStartReceiverIfNeeded(); if !running { modeChanged() } }
+    }
+    @objc private func displaySettingsChanged() {
+        let defaults = UserDefaults.standard
+        defaults.set(Self.resolutionWidths[resolutionControl.selectedSegmentIndex], forKey: "displayWidth")
+        defaults.set(Self.interfaceWidthsMM[interfaceSizeControl.selectedSegmentIndex], forKey: "displayPhysicalMM")
+        defaults.set(frameRateControl.selectedSegmentIndex == 1 ? 60 : 30, forKey: "displayFPS")
+        if running { showProblem("Tap Reconnect to apply the new display settings.") }
+    }
+    /// iPad: start the receiver as soon as the app is open.
+    private func autoStartReceiverIfNeeded() {
+        guard UIDevice.current.userInterfaceIdiom == .pad, autoSwitch.isOn, !running, !paused, !userStopped, identity != nil else { return }
+        log("Starting the display automatically")
+        toggleReceiver()
+    }
+    /// iPhone: connect to the last iPad used (or the only one found).
+    private func autoConnectIfPossible(_ targets: [TDSCarKitReceiverBrowser.Target]) {
+        guard UIDevice.current.userInterfaceIdiom == .phone, autoSwitch.isOn || resumeRequested, autoConnectPending, !running, !paused, !userStopped, !hostingHotspot,
+              modeControl.selectedSegmentIndex == 2, !targets.isEmpty,
+              Date().timeIntervalSince(lastAutoAttempt) > 4 else { return }
+        let last = UserDefaults.standard.string(forKey: "lastReceiverID") ?? ""
+        // Only the iPad chosen before (never a stranger's receiver on shared Wi-Fi).
+        guard !last.isEmpty, let target = targets.first(where: { $0.deviceID.caseInsensitiveCompare(last) == .orderedSame }) else { return }
+        autoConnectPending = false; resumeRequested = false; lastAutoAttempt = Date()
+        remoteTarget = target
+        receiverPicker.setTitle(target.name, for: .normal)
+        log("Connecting automatically to \(target.name)")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            guard let self, !self.running, self.remoteTarget == target else { return }
+            self.toggleReceiver()
+        }
+    }
+    /// While connected, a receiver that disappears and comes back (the iPad app
+    /// was closed or restarted) means the session is gone: reconnect.
+    private func watchedTargetsChanged(_ targets: [TDSCarKitReceiverBrowser.Target]) {
+        guard running, modeControl.selectedSegmentIndex == 2,
+              let id = UserDefaults.standard.string(forKey: "lastReceiverID") else { return }
+        let present = targets.contains { $0.deviceID.caseInsensitiveCompare(id) == .orderedSame }
+        if !present {
+            // Only count it lost if it stays gone (ignore brief mDNS blips and other receivers).
+            guard lostCheck == nil, !watchedTargetLost else { return }
+            let check = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.lostCheck = nil
+                self.watchedTargetLost = true; self.log("iPad display went away; waiting for it to return")
+            }
+            lostCheck = check
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: check)
+            return
+        }
+        lostCheck?.cancel(); lostCheck = nil
+        guard watchedTargetLost, autoSwitch.isOn, !paused, !userStopped else { return }
+        watchedTargetLost = false
+        log("iPad display is back; reconnecting")
+        endSessionOnIPad()
+        stop(); autoConnectPending = true; lastAutoAttempt = .distantPast
+        modeChanged()
+    }
+    /// Countries that drive on the left use right-hand-drive cars.
+    static var regionDrivesOnLeft: Bool {
+        let left: Set<String> = ["GB","IE","AU","NZ","JP","IN","ZA","SG","MY","TH","ID","HK","PK","BD","LK","KE","UG","TZ","ZW","ZM","MT","CY","JM","TT","BS","BB","MU","NP","BT","MO","BN","FJ","PG","NA","BW","LS","SZ","MZ","MW","GY","SR"]
+        return left.contains(Locale.current.region?.identifier ?? "")
+    }
+    /// Turns technical connection errors into one plain sentence with a next step.
+    static func plainError(_ message: String) -> String {
+        if message.contains("rejected accessory authentication") || message.contains("rejected identification") {
+            return "iOS refused the connection. Restart both apps; if it keeps happening, forget TDS Car Kit in Settings → General → CarPlay and try again."
+        }
+        if message.contains("timed out") || message.contains("No CarPlay control connection") {
+            return "Couldn't reach CarPlay. Check that both devices are on the same Wi-Fi and the Wi-Fi password is right, then tap Reconnect."
+        }
+        if message.contains("transport failed") {
+            return "This iPhone couldn't start CarPlay. Close and reopen TDS Car Kit, then tap Reconnect."
+        }
+        return "CarPlay disconnected. Tap Reconnect to try again."
+    }
+    /// The other device's address for control messages.
+    private var otherDevice: String? {
+        UIDevice.current.userInterfaceIdiom == .pad ? phoneAddress
+            : (remoteTarget?.address ?? UserDefaults.standard.string(forKey: "lastReceiverAddress"))
+    }
+    private func tellOther(_ command: String) {
+        guard let address = otherDevice else { return }
+        SessionControl.send(command, to: address)
+    }
+    /// Pause: end CarPlay on both devices but stay ready. Resume (either device, or the
+    /// Start shortcut) brings it back. Remembered if the app is closed.
+    private func pauseConnection() { applyPause(); tellOther(SessionControl.pause) }
+    private func applyPause() {
+        paused = true; userStopped = false
+        retryTimer?.invalidate(); retryTimer = nil; resumeRequested = false; autoConnectPending = false
+        ownedByReceiver = false; reconnectButton.isHidden = true
+        if UIDevice.current.userInterfaceIdiom == .phone { endSessionOnIPad() }
+        if running { stop() }
+        log("CarPlay paused")
+        modeChanged()
+    }
+    /// Stop: end CarPlay and turn everything off on both devices. Nothing starts by itself
+    /// until Start/Connect or the Start shortcut. Remembered if the app is closed.
+    @objc private func stopEverything() { applyStop(); tellOther(SessionControl.stop) }
+    private func applyStop() {
+        userStopped = true; paused = false
+        retryTimer?.invalidate(); retryTimer = nil; resumeRequested = false; autoConnectPending = false
+        ownedByReceiver = false; reconnectButton.isHidden = true
+        if UIDevice.current.userInterfaceIdiom == .phone { endSessionOnIPad() }
+        if running { stop() }
+        log("CarPlay stopped")
+        modeChanged()
+    }
+    private func resumeConnection() { applyResume(); tellOther(SessionControl.resume) }
+    private func applyResume() {
+        paused = false; userStopped = false; retryCount = 0
+        log("Starting CarPlay")
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            if !running, identity != nil { toggleReceiver() }
+            return
+        }
+        if modeControl.selectedSegmentIndex != 2 { modeControl.selectedSegmentIndex = 2 }
+        resumeRequested = true; autoConnectPending = true; lastAutoAttempt = .distantPast
+        modeChanged()
+    }
+    /// Messages from the other device. Only the paired counterpart may control us.
+    private func handleControl(_ command: String, from sender: String) {
+        let pad = UIDevice.current.userInterfaceIdiom == .pad
+        if pad, command == SessionControl.hello {
+            pairingWindow.open(for: sender)
+            UserDefaults.standard.set(SessionControl.norm(sender), forKey: "lastPhoneAddress")
+            if paused || userStopped { applyResume() }   // the phone wants CarPlay: wake up
+            return
+        }
+        guard let other = otherDevice, SessionControl.sameHost(sender, other) else {
+            log("Ignored a control message from a device that isn't your \(pad ? "iPhone" : "iPad")"); return
+        }
+        switch command {
+        case SessionControl.endSession where pad: remoteEndedSession()
+        case SessionControl.pause: applyPause()
+        case SessionControl.stop: applyStop()
+        case SessionControl.resume: applyResume()
+        case SessionControl.reconnect where !pad:
+            log("The iPad lost the picture; reconnecting"); reconnect()
+        case let state where !pad && state.hasPrefix(SessionControl.statePrefix):
+            let value = String(state.dropFirst(SessionControl.statePrefix.count))
+            if value == "streaming", running {
+                statusLabel.text = "Showing on \(remoteTarget?.name ?? "your iPad")"
+                reconnectButton.isHidden = true; retryCount = 0
+            }
+        default: break
+        }
+    }
+    /// iPad: CarPlay only sends frames when the screen changes, so silence alone is not a
+    /// failure. After 8 s without video, ask for a key frame; if none arrives within 4 s,
+    /// tell the iPhone to reconnect; if the picture still doesn't return, restart here.
+    private func startWatchdog() {
+        guard UIDevice.current.userInterfaceIdiom == .pad, watchdog == nil else { return }
+        lastVideoAt = Date()
+        watchdog = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            guard let self, self.running, self.displayedVideo, UIApplication.shared.applicationState == .active else { return }
+            let idle = Date().timeIntervalSince(self.lastVideoAt)
+            if let asked = self.keyframeAskedAt {
+                let since = Date().timeIntervalSince(asked)
+                if since > 4, since < 6 {
+                    self.log("No video from the iPhone; asking it to reconnect")
+                    self.showStalled(true)
+                    self.tellOther(SessionControl.reconnect)
+                } else if since > 16 {
+                    self.log("Still no video; restarting the display")
+                    self.keyframeAskedAt = nil
+                    self.reconnect()
+                }
+            } else if idle > 8 {
+                self.keyframeAskedAt = Date(); self.requestKeyFrame()
+            }
+        }
+    }
+    /// iPad: a "Reconnecting…" banner over the frozen picture instead of a silent freeze.
+    private func showStalled(_ on: Bool) {
+        guard let container = fullscreenContainer else { return }
+        container.viewWithTag(7703)?.removeFromSuperview()
+        guard on else { return }
+        let banner = UILabel(); banner.tag = 7703
+        banner.text = "  Reconnecting…  "; banner.textColor = .white; banner.font = .preferredFont(forTextStyle: .headline)
+        banner.backgroundColor = UIColor.black.withAlphaComponent(0.7); banner.layer.cornerRadius = 12; banner.clipsToBounds = true
+        banner.translatesAutoresizingMaskIntoConstraints = false; container.addSubview(banner)
+        NSLayoutConstraint.activate([banner.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+            banner.topAnchor.constraint(equalTo: container.safeAreaLayoutGuide.topAnchor, constant: 16),
+            banner.heightAnchor.constraint(equalToConstant: 44)])
+    }
+    /// Reconnect: iPad restarts the display; iPhone ends the old session on the iPad and
+    /// connects again.
+    @objc private func reconnect() {
+        log("Reconnecting")
+        reconnectButton.isHidden = true
+        paused = false; userStopped = false
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            if running { stop() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self, !self.running, self.identity != nil else { return }
+                self.toggleReceiver()
+            }
+        } else {
+            endSessionOnIPad()
+            if running { stop() }
+            resumeRequested = true; retryCount = 0; autoConnectPending = true; lastAutoAttempt = .distantPast
+            // Give the iPad a moment to hang up and listen again before reconnecting.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.modeChanged() }
+        }
+    }
+    /// Tells the last iPad to hang up (iOS streams to it directly, so stopping here is not enough).
+    private func endSessionOnIPad() {
+        guard UIDevice.current.userInterfaceIdiom == .phone,
+              let address = remoteTarget?.address ?? UserDefaults.standard.string(forKey: "lastReceiverAddress") else { return }
+        SessionControl.sendEndSession(to: address) { [weak self] ok in
+            self?.log(ok ? "Asked the iPad to end CarPlay" : "Could not reach the iPad to end CarPlay")
+        }
+    }
+    /// Retries with growing gaps (2, 5, 15, 30, 60 s), then gives up until the app is reopened.
+    private func scheduleRetry(_ reason: String) {
+        guard UIDevice.current.userInterfaceIdiom == .phone, autoSwitch.isOn, !paused, !userStopped, !hostingHotspot else { return }
+        let delays: [TimeInterval] = [2, 5, 15, 30, 60]
+        guard retryCount < delays.count else {
+            log("\(reason); stopped retrying.")
+            showProblem("Couldn't reconnect. Check that both devices are on the same Wi-Fi, then tap Reconnect.")
+            return
+        }
+        let delay = delays[retryCount]; retryCount += 1
+        log("\(reason); retrying in \(Int(delay)) s (attempt \(retryCount) of \(delays.count))")
+        retryTimer?.invalidate()
+        retryTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            guard let self, !self.running, !self.paused else { return }
+            self.autoConnectPending = true; self.lastAutoAttempt = .distantPast
+            self.modeChanged()
+        }
+    }
+    @objc private func backToCarPlay() {
+        showFullscreen()
+        if ownedByReceiver { hideCarKitPanel(); receiver.requestUI() }
+    }
+    @objc private func securityChanged() {
+        UserDefaults.standard.set(securityControl.selectedSegmentIndex == 0 ? 2 : 3, forKey: "wifiSecurityType")
+    }
+    /// iPad: the iPhone asked to end the session. Hang up, then listen again.
+    private func remoteEndedSession() {
+        guard running, !paused else { return }
+        log("iPhone ended the CarPlay session")
+        stop()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self, !self.running, !self.paused, self.identity != nil else { return }
+            self.toggleReceiver()
+        }
+    }
+    /// Shown when the TDS Car Kit icon on the CarPlay Home Screen is tapped.
+    private func showCarKitPanel() {
+        guard let container = fullscreenContainer, container.viewWithTag(7702) == nil else { return }
+        let panel = UIView(); panel.tag = 7702
+        panel.backgroundColor = UIColor.black.withAlphaComponent(0.92)
+        panel.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(panel)
+        func button(_ title: String, _ symbol: String, _ action: @escaping () -> Void) -> UIButton {
+            var config = UIButton.Configuration.filled(); config.title = title
+            config.image = UIImage(systemName: symbol); config.imagePadding = 10; config.cornerStyle = .large
+            config.contentInsets = NSDirectionalEdgeInsets(top: 20, leading: 28, bottom: 20, trailing: 28)
+            return UIButton(configuration: config, primaryAction: UIAction { _ in action() })
+        }
+        let title = UILabel(); title.text = "TDS Car Kit"; title.font = .preferredFont(forTextStyle: .largeTitle); title.textColor = .white
+        let back = button("Back to CarPlay", "car.fill") { [weak self] in self?.backToCarPlay() }
+        let pause = button("Pause CarPlay", "pause.circle") { [weak self] in self?.pauseConnection() }
+        let settings = button("Settings", "gearshape") { [weak self] in self?.showConnectionSettings() }
+        let stopAll = button("Stop", "stop.circle") { [weak self] in self?.stopEverything() }
+        pause.configuration?.baseBackgroundColor = .systemGray; settings.configuration?.baseBackgroundColor = .systemGray
+        stopAll.configuration?.baseBackgroundColor = .systemRed
+        let again = button("Reconnect", "arrow.clockwise") { [weak self] in self?.hideCarKitPanel(); self?.reconnect() }
+        again.configuration?.baseBackgroundColor = .systemGray
+        let stack = UIStackView(arrangedSubviews: [title, back, again, pause, stopAll, settings])
+        stack.axis = .vertical; stack.spacing = 18; stack.alignment = .center
+        stack.translatesAutoresizingMaskIntoConstraints = false; panel.addSubview(stack)
+        NSLayoutConstraint.activate([
+            panel.leadingAnchor.constraint(equalTo: container.leadingAnchor), panel.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            panel.topAnchor.constraint(equalTo: container.topAnchor), panel.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            stack.centerXAnchor.constraint(equalTo: panel.centerXAnchor), stack.centerYAnchor.constraint(equalTo: panel.centerYAnchor)])
+    }
+    private func hideCarKitPanel() { fullscreenContainer?.viewWithTag(7702)?.removeFromSuperview() }
+    @objc private func overlayOpacityChanged() {
+        UserDefaults.standard.set(overlayOpacitySlider.value, forKey: "overlayOpacity")
+        fullscreenContainer?.viewWithTag(7701)?.alpha = CGFloat(overlayOpacitySlider.value)
+    }
+    @objc private func handleCommand(_ note: Notification) {
+        guard let raw = note.object as? String, let command = CarKitCommands.Command(rawValue: raw) else { return }
+        CarKitCommands.pending = nil
+        perform(command)
+    }
+    private func perform(_ command: CarKitCommands.Command) {
+        switch command {
+        case .reconnect:
+            log("Reconnect requested from Shortcuts")
+            reconnect()
+        case .pause:
+            log("Pause requested from Shortcuts")
+            pauseConnection()
+        case .stop:
+            log("Stop requested from Shortcuts")
+            stopEverything()
+        case .start:
+            log("Start requested from Shortcuts")
+            paused = false; userStopped = false
+            tellOther(SessionControl.resume)
+            if UIDevice.current.userInterfaceIdiom == .pad {
+                if !running, identity != nil { toggleReceiver() }
+            } else {
+                if running { endSessionOnIPad(); stop() }
+                if modeControl.selectedSegmentIndex != 2 { modeControl.selectedSegmentIndex = 2 }
+                resumeRequested = true; retryCount = 0
+                autoConnectPending = true; lastAutoAttempt = .distantPast
+                modeChanged()
+            }
+        }
     }
     @objc private func copyLog() { UIPasteboard.general.string = lines.joined(separator: "\n") }
     @objc private func copyWebAddress() { UIPasteboard.general.string = webURL }
