@@ -42,13 +42,13 @@ final class WelcomeViewController: UIViewController {
             style: .body, color: .secondaryLabel))
 
         if isPad {
-            content.addArrangedSubview(step("1", "Start the display", "Connect this iPad to Wi-Fi, then tap Start CarPlay display."))
-            content.addArrangedSubview(step("2", "Connect from your iPhone", "Open TDS Car Kit on the iPhone, choose Send to an iPad and select this display."))
+            content.addArrangedSubview(step("1", "Keep this app open", "The display starts by itself. Use the same Wi-Fi network as your iPhone, such as home Wi-Fi or a travel router in the car."))
+            content.addArrangedSubview(step("2", "Open TDS Car Kit on your iPhone", "The first time, choose On my iPad and pick this iPad. After that it connects by itself."))
             content.addArrangedSubview(step("3", "Use CarPlay", "Accept the iPhone prompt. The iPad shows CarPlay and plays audio through its speakers."))
         } else {
-            content.addArrangedSubview(step("1", "Choose a role", "The three choices on the next screen tell you where CarPlay will appear."))
-            content.addArrangedSubview(step("2", "Connect both screens", "If you use an iPad or a car browser, keep both devices on the same reachable Wi-Fi network."))
-            content.addArrangedSubview(step("3", "Start and keep the app open", "For a car browser, enable browser standby in Setup and tap Connect CarPlay in the browser. Accept the iPhone prompt, then use the chosen screen for touch input."))
+            content.addArrangedSubview(step("1", "Choose where CarPlay appears", "Usually your iPad. You can change this later."))
+            content.addArrangedSubview(step("2", "Use the same Wi-Fi", "Both devices must be on the same Wi-Fi: your home network, or a small travel router in the car (no internet needed). This iPhone’s own Personal Hotspot won’t work."))
+            content.addArrangedSubview(step("3", "Connect", "Tap Connect and accept the CarPlay prompt. After the first time, it connects automatically."))
         }
 
         let why = UIStackView()
@@ -59,8 +59,8 @@ final class WelcomeViewController: UIViewController {
         why.layer.cornerRadius = 18
         why.addArrangedSubview(label(isPad ? "About Wi-Fi" : "Why do we ask for a Wi-Fi password?", style: .headline, color: .label))
         why.addArrangedSubview(label(isPad
-            ? "The iPad receiver normally needs no Wi-Fi password in TDS Car Kit. It just needs to be on the same network as the iPhone."
-            : "The CarPlay accessory handshake needs the network name and password so iOS can establish the connection. TDS Car Kit does not change your Wi-Fi settings. The password is saved in this iPhone’s Keychain, never in diagnostics, and can be forgotten in Setup. An open network needs no password.",
+            ? "The iPad needs no Wi-Fi password here. It just needs to be on the same Wi-Fi network as your iPhone (not the iPhone’s Personal Hotspot)."
+            : "CarPlay over Wi-Fi works like a car: iOS joins the Wi-Fi network you enter here for CarPlay, so use the network both devices are on. The password stays in this iPhone’s Keychain and can be forgotten in Settings.",
             style: .subheadline, color: .secondaryLabel))
         content.addArrangedSubview(why)
 
