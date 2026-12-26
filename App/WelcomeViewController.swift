@@ -42,12 +42,12 @@ final class WelcomeViewController: UIViewController {
             style: .body, color: .secondaryLabel))
 
         if isPad {
-            content.addArrangedSubview(step("1", "Keep this app open", "The display starts by itself. Use the same Wi-Fi network as your iPhone, such as home Wi-Fi or a travel router in the car."))
+            content.addArrangedSubview(step("1", "Keep this app open", "The display starts by itself. Use the same Wi-Fi network as your iPhone, such as home Wi-Fi, a travel router in the car, or this iPad’s own Personal Hotspot."))
             content.addArrangedSubview(step("2", "Open TDS Car Kit on your iPhone", "The first time, choose On my iPad and pick this iPad. After that it connects by itself."))
             content.addArrangedSubview(step("3", "Use CarPlay", "Accept the iPhone prompt. The iPad shows CarPlay and plays audio through its speakers."))
         } else {
             content.addArrangedSubview(step("1", "Choose where CarPlay appears", "Usually your iPad. You can change this later."))
-            content.addArrangedSubview(step("2", "Use the same Wi-Fi", "Both devices must be on the same Wi-Fi: your home network, or a small travel router in the car (no internet needed). This iPhone’s own Personal Hotspot won’t work."))
+            content.addArrangedSubview(step("2", "Use the same Wi-Fi", "Both devices must be on the same Wi-Fi: your home network, a small travel router in the car (no internet needed), or a cellular iPad’s Personal Hotspot. This iPhone’s own Personal Hotspot won’t work."))
             content.addArrangedSubview(step("3", "Connect", "Tap Connect and accept the CarPlay prompt. After the first time, it connects automatically."))
         }
 
@@ -59,7 +59,7 @@ final class WelcomeViewController: UIViewController {
         why.layer.cornerRadius = 18
         why.addArrangedSubview(label(isPad ? "About Wi-Fi" : "Why do we ask for a Wi-Fi password?", style: .headline, color: .label))
         why.addArrangedSubview(label(isPad
-            ? "The iPad needs no Wi-Fi password here. It just needs to be on the same Wi-Fi network as your iPhone (not the iPhone’s Personal Hotspot)."
+            ? "The iPad needs no Wi-Fi password here. It just needs to be on the same Wi-Fi network as your iPhone, or share its own Personal Hotspot for the iPhone to join (not the iPhone’s hotspot)."
             : "CarPlay over Wi-Fi works like a car: iOS joins the Wi-Fi network you enter here for CarPlay, so use the network both devices are on. The password stays in this iPhone’s Keychain and can be forgotten in Settings.",
             style: .subheadline, color: .secondaryLabel))
         content.addArrangedSubview(why)
