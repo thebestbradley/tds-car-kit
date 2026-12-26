@@ -5,7 +5,7 @@ import Foundation
 /// bridge carries CarPlay from a hardware adapter; the USB cable path is the
 /// direct-cable experiment, which iOS currently refuses (see docs/CONNECTION-PATHS.md).
 enum ConnectionPath: String, CaseIterable {
-    case homeWiFi, travelRouter, piBridge, usbCable
+    case homeWiFi, travelRouter, ipadHotspot, piBridge, usbCable
 
     var key: String { "path." + rawValue }
     var isBeta: Bool { self == .piBridge || self == .usbCable }
@@ -14,6 +14,7 @@ enum ConnectionPath: String, CaseIterable {
         switch self {
         case .homeWiFi: return "Home Wi-Fi"
         case .travelRouter: return "Travel router in the car"
+        case .ipadHotspot: return "iPad's Personal Hotspot"
         case .piBridge: return "Raspberry Pi bridge (beta)"
         case .usbCable: return "USB cable, iPhone to iPad (beta)"
         }
@@ -22,6 +23,7 @@ enum ConnectionPath: String, CaseIterable {
         switch self {
         case .homeWiFi: return "Both devices on the same Wi-Fi network, such as at home."
         case .travelRouter: return "A small Wi-Fi router powered in the car. It needs no internet; the iPhone keeps using cellular data."
+        case .ipadHotspot: return "A cellular iPad shares its Personal Hotspot and this iPhone joins it. Needs a data plan on the iPad that allows hotspot; the iPhone keeps its own cellular data."
         case .piBridge: return "A CarPlay adapter on a Raspberry Pi sends the picture to this iPad. Needs the Pi bridge software (Tools/pi-bridge)."
         case .usbCable: return "Experimental. iOS currently refuses CarPlay over a direct cable, so this will not show a picture."
         }
@@ -50,6 +52,14 @@ enum TravelRouter {
     static var ssid: String {
         get { UserDefaults.standard.string(forKey: "routerSSID") ?? "" }
         set { UserDefaults.standard.set(newValue, forKey: "routerSSID") }
+    }
+}
+
+/// The iPad's Personal Hotspot network (usually the iPad's name). Its password lives in the Keychain.
+enum IPadHotspot {
+    static var ssid: String {
+        get { UserDefaults.standard.string(forKey: "ipadHotspotSSID") ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: "ipadHotspotSSID") }
     }
 }
 

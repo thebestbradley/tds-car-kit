@@ -40,6 +40,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let routerSSIDField = UITextField()
     private let routerPasswordField = UITextField()
     private var routerRows: [UIView] = []
+    private let hotspotSSIDField = UITextField()
+    private let hotspotPasswordField = UITextField()
+    private var ipadHotspotRows: [UIView] = []
     private var homeRows: [UIView] = []
     private let piHostField = UITextField()
     private var piHostRow: UIView?
@@ -51,8 +54,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// iPad: the picture on screen comes from the Pi bridge (touches and key frames go there).
     private var videoFromPi = false
     private var piTouchDown = false
-    /// iPhone: the Wi-Fi details to give iOS, from the enabled paths. The travel router
-    /// wins while the iPhone is joined to it; otherwise the home network.
+    /// iPhone: the Wi-Fi details to give iOS, from the enabled paths. The travel router or
+    /// the iPad's hotspot wins while the iPhone is joined to it; otherwise the home network.
     private func chosenNetwork() -> (ssid: String, password: String, label: String)? {
         let home = ssidField.text ?? ""
         let homePassword = openNetworkSwitch.isOn ? "" : (passwordField.text ?? "")
@@ -60,9 +63,14 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         let homeOK = ConnectionPath.homeWiFi.isOn && !home.isEmpty && (openNetworkSwitch.isOn || !homePassword.isEmpty)
         let routerOK = ConnectionPath.travelRouter.isOn && !router.isEmpty
         let routerNet = (router, routerPasswordField.text ?? "", "travel router")
+        let hotspot = IPadHotspot.ssid
+        let hotspotOK = ConnectionPath.ipadHotspot.isOn && !hotspot.isEmpty
+        let hotspotNet = (hotspot, hotspotPasswordField.text ?? "", "iPad's Personal Hotspot")
         if routerOK, currentSSID == router { return routerNet }
+        if hotspotOK, currentSSID == hotspot { return hotspotNet }
         if homeOK, currentSSID == nil || currentSSID == home { return (home, homePassword, "home Wi-Fi") }
         if routerOK { return routerNet }
+        if hotspotOK { return hotspotNet }
         if homeOK { return (home, homePassword, "home Wi-Fi") }
         return nil
     }
@@ -425,9 +433,24 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             routerNote.font = .preferredFont(forTextStyle: .footnote); routerNote.textColor = .secondaryLabel
             routerNote.text = "Set the router up once with any network name and password, join it on both the iPhone and the iPad, then enter it here. Leave the password empty if the router has none. TDS Car Kit uses it automatically whenever this iPhone is on it."
             routerRows = [field(routerSSIDField, title: "Router network name"), field(routerPasswordField, title: "Router password"), routerNote]
+            hotspotSSIDField.text = IPadHotspot.ssid
+            hotspotSSIDField.autocapitalizationType = .none; hotspotSSIDField.autocorrectionType = .no
+            hotspotPasswordField.isSecureTextEntry = true
+            hotspotPasswordField.text = (try? WiFiCredentials.password(for: IPadHotspot.ssid)) ?? nil
+            hotspotSSIDField.addAction(UIAction { [weak self] _ in
+                guard let self else { return }
+                IPadHotspot.ssid = (self.hotspotSSIDField.text ?? "").trimmingCharacters(in: .whitespaces)
+                self.hotspotPasswordField.text = (try? WiFiCredentials.password(for: IPadHotspot.ssid)) ?? nil
+            }, for: .editingChanged)
+            hotspotPasswordField.addAction(UIAction { [weak self] _ in self?.saveHotspotPassword() }, for: .editingDidEnd)
+            let ipadHotspotNote = UILabel(); ipadHotspotNote.numberOfLines = 0
+            ipadHotspotNote.font = .preferredFont(forTextStyle: .footnote); ipadHotspotNote.textColor = .secondaryLabel
+            ipadHotspotNote.text = "On the iPad, open Settings > Personal Hotspot and turn on Allow Others to Join. The network name is the iPad's name. Join it on this iPhone once, then enter the same name and password here. TDS Car Kit uses it automatically whenever this iPhone is on it."
+            ipadHotspotRows = [field(hotspotSSIDField, title: "iPad hotspot name"), field(hotspotPasswordField, title: "iPad hotspot password"), ipadHotspotNote]
             let section = header("Connection paths"); pathHeader = section
             ordered += [divider(), section, pathRow(.homeWiFi)] + homeRows
-            ordered += [pathRow(.travelRouter)] + routerRows + [hotspotNote]
+            ordered += [pathRow(.travelRouter)] + routerRows
+            ordered += [pathRow(.ipadHotspot)] + ipadHotspotRows + [hotspotNote]
         }
         // Rarely needed options live under a collapsed Advanced section.
         var advanced: [UIView] = [networkFields[0], networkFields[1]]                           // receiver name, IP address
@@ -947,7 +970,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                     if requestPermission { self.networkSummary.text = "Wi-Fi name unavailable. Keep the saved profile or enter it manually." }
                     return
                 }
-                if self.ssidField.text != network.ssid, network.ssid != TravelRouter.ssid {
+                if self.ssidField.text != network.ssid, network.ssid != TravelRouter.ssid, network.ssid != IPadHotspot.ssid {
                     self.ssidField.text = network.ssid; self.networkNameChanged(); self.loadWiFiPassword()
                 }
                 self.refreshNetworkSummary()
@@ -959,6 +982,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         guard !ssid.isEmpty else { return }
         do { try WiFiCredentials.save(routerPasswordField.text ?? "", for: ssid); log("Travel router details saved in Keychain") }
         catch { statusLabel.text = "Could not save the router password securely. Please retry." }
+    }
+    private func saveHotspotPassword() {
+        let ssid = IPadHotspot.ssid
+        guard !ssid.isEmpty else { return }
+        do { try WiFiCredentials.save(hotspotPasswordField.text ?? "", for: ssid); log("iPad hotspot details saved in Keychain") }
+        catch { statusLabel.text = "Could not save the hotspot password securely. Please retry." }
     }
     @objc private func forgetWiFiPassword() {
         do {
@@ -1014,7 +1043,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             // iPhone hosts the hotspot it is not on any Wi-Fi network, and iOS would turn
             // Wi-Fi on by itself to look for the network we name (dropping the hotspot).
             guard !hostingHotspot else {
-                statusLabel.text = "This iPhone is sharing its Personal Hotspot, so it isn't on a Wi-Fi network iOS can use for CarPlay. Put both devices on the same Wi-Fi (a home network or a travel router)."
+                statusLabel.text = "This iPhone is sharing its Personal Hotspot, so it isn't on a Wi-Fi network iOS can use for CarPlay. Put both devices on the same Wi-Fi (a home network, a travel router or the iPad's Personal Hotspot)."
                 log("Not requesting CarPlay: this iPhone is hosting a Personal Hotspot")
                 return
             }
@@ -1023,9 +1052,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             }
             let network = chosenNetwork()
             guard network != nil || wiredMode else {
-                statusLabel.text = ConnectionPath.homeWiFi.isOn || ConnectionPath.travelRouter.isOn
-                    ? "Enter the Wi-Fi details for home Wi-Fi or the travel router in Setup."
-                    : "Turn on a connection path in Setup (home Wi-Fi or travel router)."
+                statusLabel.text = ConnectionPath.homeWiFi.isOn || ConnectionPath.travelRouter.isOn || ConnectionPath.ipadHotspot.isOn
+                    ? "Enter the Wi-Fi details for home Wi-Fi, the travel router or the iPad's hotspot in Setup."
+                    : "Turn on a connection path in Setup (home Wi-Fi, travel router or the iPad's hotspot)."
                 revealSettings(); return
             }
             if let network { log("Connection path: \(network.label)") }
@@ -1171,9 +1200,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         explanation.text = remote ? "Choose your iPad and send CarPlay to its screen."
             : local ? "Display CarPlay here or in your car’s web browser." : "Navigation, music and touch control from your iPhone."
         connectionHelp.text = remote
-            ? "Both devices must be on the same Wi-Fi: your home network or a travel router in the car. This iPhone’s own Personal Hotspot won’t work."
+            ? "Both devices must be on the same Wi-Fi: your home network, a travel router in the car, or the iPad’s Personal Hotspot. This iPhone’s own Personal Hotspot won’t work."
             : local ? "Start CarPlay here, then open the browser link shown below on the same Wi-Fi. Keep this app open."
-            : "Open TDS Car Kit on your iPhone. Both devices must be on the same Wi-Fi — not the iPhone’s Personal Hotspot."
+            : "Open TDS Car Kit on your iPhone. Both devices must be on the same Wi-Fi: home Wi-Fi, a travel router, or this iPad’s Personal Hotspot (not the iPhone’s)."
         driveRow.isHidden = remote
         let pad = UIDevice.current.userInterfaceIdiom == .pad
         roleSection.isHidden = pad || running || paused
@@ -1205,16 +1234,17 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         if !pad {
             // Each path's details show only while that path is on (and only when sending to an iPad).
             pathHeader?.isHidden = !remote
-            pathRows[.homeWiFi]?.isHidden = !remote; pathRows[.travelRouter]?.isHidden = !remote
+            pathRows[.homeWiFi]?.isHidden = !remote; pathRows[.travelRouter]?.isHidden = !remote; pathRows[.ipadHotspot]?.isHidden = !remote
             if remote && !ConnectionPath.homeWiFi.isOn { homeRows.forEach { $0.isHidden = true } }
             routerRows.forEach { $0.isHidden = !remote || !ConnectionPath.travelRouter.isOn }
+            ipadHotspotRows.forEach { $0.isHidden = !remote || !ConnectionPath.ipadHotspot.isOn }
         }
         if paused { startButton.setTitle("Resume CarPlay", for: .normal); statusLabel.text = "Paused" }
         else if userStopped { statusLabel.text = "Stopped" }
         refreshCurrentNetwork(requestPermission: false)
     }
     private func setEditing(_ value: Bool) {
-        [nameField, ipField, ssidField, passwordField, channelField, routerSSIDField, routerPasswordField, piHostField].forEach { $0.isEnabled = value }
+        [nameField, ipField, ssidField, passwordField, channelField, routerSSIDField, routerPasswordField, hotspotSSIDField, hotspotPasswordField, piHostField].forEach { $0.isEnabled = value }
         pathSwitches.values.forEach { $0.isEnabled = value }; betaSwitch.isEnabled = value
         openNetworkSwitch.isEnabled = value
         audioSwitch.isEnabled = value
